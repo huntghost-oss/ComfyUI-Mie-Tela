@@ -14,6 +14,7 @@ TelaModel = io.Custom("MIE_TELA_MODEL")
 TelaOptions = io.Custom("MIE_TELA_OPTIONS")
 FL2VAReferences = io.Custom("MIE_TELA_FL2VA_REFERENCES")
 Ref2VAReferences = io.Custom("MIE_TELA_REF2VA_REFERENCES")
+FrameLocks = io.Custom("MIE_TELA_FRAME_LOCKS")
 
 CATEGORY = "Mie/Tela"
 SETTINGS = f"{CATEGORY}/Settings"
@@ -149,15 +150,42 @@ class TelaRef2VAReferences(io.ComfyNode):
             node_id="MieTelaRef2VAReferences", display_name="Tela Ref2VA References 🐑", category=CATEGORY,
             inputs=[*ref2va_inputs(accept_image_batches=True), additional_reference_audio_input(),
                     io.Audio.Input("source_audio", optional=True, display_name="Keep Audio"),
-                    *ref2va_frame_inputs(suffix=""), persona_pack_input()],
+                    *ref2va_frame_inputs(suffix=""), persona_pack_input(),
+                    FrameLocks.Input("frame_locks", optional=True, display_name="Frame Locks",
+                                     tooltip="Pictures locked at chosen frames, from Tela Frame Lock nodes.")],
             outputs=[Ref2VAReferences.Output("references")],
         )
 
     @classmethod
-    def execute(cls, lock_first_frame=None, lock_last_frame=None, **references):
+    def execute(cls, lock_first_frame=None, lock_last_frame=None, frame_locks=None, **references):
         if lock_first_frame is not None or lock_last_frame is not None:
             references["frame_locks"] = (lock_first_frame, lock_last_frame)
+        if frame_locks:
+            references["frame_lock_list"] = tuple(frame_locks)
         return io.NodeOutput(references)
+
+
+class TelaFrameLock(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MieTelaFrameLock", display_name="Tela Frame Lock 🐑", category=CATEGORY,
+            description="Lock a picture at any frame of a Ref2VA video. Chain several, then connect to Tela Ref2VA "
+                        "References.",
+            inputs=[
+                io.Image.Input("image", display_name="Picture"),
+                io.Int.Input("frame", display_name="Frame", default=0, min=-100000, max=100000,
+                             tooltip="Video frame at 24 fps, counted from 0 (2.5 s = 60). Negative numbers count from "
+                                     "the end: -1 is the last frame."),
+                FrameLocks.Input("frame_locks", optional=True, display_name="Frame Locks",
+                                 tooltip="Chain from another Tela Frame Lock."),
+            ],
+            outputs=[FrameLocks.Output("frame_locks", display_name="Frame Locks")],
+        )
+
+    @classmethod
+    def execute(cls, image, frame, frame_locks=None):
+        return io.NodeOutput((*(frame_locks or ()), (image, frame)))
 
 
 class TelaSamplerV2(TelaRuntimeNode):

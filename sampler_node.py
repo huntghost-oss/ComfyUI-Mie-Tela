@@ -191,14 +191,31 @@ def persona_pack_input():
                            tooltip="Optionally add an existing Tela refmod by name or path when generating with frame locks.")
 
 
-def add_frame_guides(conditions, geometry, first, last, *, video_vae, vae_cache=None):
-    """Anchor the first and last frames on H3 conditioning, as MiniMaxH3AddGuide does."""
+def resolve_frame_locks(frame_locks, frame_lock_list, frames):
+    """Return the (image, frame) anchors in frame order: First/Last Frame plus Tela Frame Lock chains."""
+    lock_first, lock_last = frame_locks or (None, None)
+    locks = [(image, index) for image, index in ((lock_first, 0), (lock_last, frames - 1)) if image is not None]
+    for image, frame in frame_lock_list or ():
+        index = frame if frame >= 0 else frames + frame
+        if not 0 <= index < frames:
+            raise ValueError(f"Frame lock {frame} is outside this {frames}-frame video. Use 0 to {frames - 1}, "
+                             "or a negative number counted from the end.")
+        locks.append((image[:1] if image.ndim == 4 and image.shape[0] > 1 else image, index))
+    indices = [index for _, index in locks]
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"Two frame locks share frame {next(i for i in indices if indices.count(i) > 1)}. "
+                         "Keep one picture per frame.")
+    return sorted(locks, key=lambda lock: lock[1])
+
+
+def add_frame_guides(conditions, geometry, first, last, *, video_vae, vae_cache=None, extra=()):
+    """Anchor the first and last frames, plus any extra (image, frame) locks, as MiniMaxH3AddGuide does."""
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3AddGuide, _empty_av_latent
 
     width, height, frames = geometry
     latent = _empty_av_latent(width, height, frames)[0]
     vae = load_vae(video_vae, CONDITION_VIDEO_VAE, cache=vae_cache)
-    for image, index in ((first, 0), (last, -1)):
+    for image, index in ((first, 0), (last, -1), *extra):
         if image is not None:
             conditions = MiniMaxH3AddGuide.execute(conditions, latent, index, vae=vae, image=image).args[0]
     return conditions
@@ -372,7 +389,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
               preview_interval=PREVIEW_DEFAULTS["interval"], preview_size=PREVIEW_DEFAULTS["size"],
               preview_frames=PREVIEW_DEFAULTS["frames"], preview_fps=PREVIEW_DEFAULTS["fps"],
               preview_decoder=PREVIEW_DEFAULTS["decoder"], window_settings=None, strict_runtime_options=False,
-              frame_locks=None, persona_pack="", residency_policy=FOLLOW_SERVER):
+              frame_locks=None, persona_pack="", residency_policy=FOLLOW_SERVER, frame_lock_list=()):
     if not allow_auto_vae:
         for label, selection, directory, placeholder in (
             ("Text Encoder", text_encoder, "text_encoders", SELECT_ENCODER),
@@ -414,7 +431,8 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
     reference_audio = audio_references[0] if len(audio_references) == 1 else None
     extra = ordered_reference_pictures(reference_images)
     lock_first, lock_last = frame_locks or (None, None)
-    locked = model_type == "Ref2VA" and (lock_first is not None or lock_last is not None)
+    locks = resolve_frame_locks(frame_locks, frame_lock_list, frames) if model_type == "Ref2VA" else []
+    locked = bool(locks)
     validate_reference_inputs(model_type, primary_picture=reference_image is not None,
                               extra_picture_count=len(extra), guide=reference_video is not None,
                               audio=bool(audio_references), has_frame_lock=locked)
@@ -441,8 +459,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
         audio_mode, audio_input = sampler_generation_audio(source_audio, reference_audio)
         pins, refmods = (), ()
         if locked:
-            locks = [(image, index) for image, index in ((lock_first, 0), (lock_last, frames - 1)) if image is not None]
-            # Append the anchors after ordinary pictures to preserve their prompt numbering.
+            # Append the anchors after ordinary pictures, in frame order, to preserve their prompt numbering.
             pins = [None] * len(pictures) + [index for _, index in locks]
             pictures.extend(image for image, _ in locks)
             if persona_pack and persona_pack.strip():
@@ -469,7 +486,9 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
     if persona_pack and persona_pack.strip():
         logger.info("Persona Pack applies to empty latent generation with locked frames. Input latent refinement ignores it.")
     if locked:
-        positive = add_frame_guides(positive, geometry, lock_first, lock_last, video_vae=video_vae, vae_cache=vae_cache)
+        extra = resolve_frame_locks(None, frame_lock_list, frames)
+        positive = add_frame_guides(positive, geometry, lock_first, lock_last, video_vae=video_vae, vae_cache=vae_cache,
+                                    extra=extra)
     if audio_latent is not None and audio_latent.shape[-1]:
         from comfy_extras.nodes_audio import vae_decode_audio
 

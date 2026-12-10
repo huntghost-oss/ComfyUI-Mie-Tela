@@ -104,6 +104,7 @@ class RuntimeNodeTest(unittest.TestCase):
             "TelaRender", "TelaH3Sampler", "TelaPikaLatent", "TelaRefineLatent", "TelaImage",
             "TelaFL2VASamplerV2", "TelaRef2VASamplerV2", "TelaH3Models",
             "TelaRuntimeSettings", "TelaWindowSettings", "TelaPreviewSettings", "TelaFL2VAReferences", "TelaRef2VAReferences",
+            "TelaFrameLock",
         ])
 
     def test_register_routes_is_idempotent(self):

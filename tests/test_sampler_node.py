@@ -292,13 +292,64 @@ class SamplerNodeTest(unittest.TestCase):
     def test_v2_ref2va_references_forward_frame_locks(self):
         v2 = load_plugin_module("sampler_v2")
         ports = v2.TelaRef2VAReferences.define_schema().inputs
-        self.assertEqual([port["id"] for port in ports[-3:]], ["lock_first_frame", "lock_last_frame", "persona_pack"])
-        self.assertEqual([port["display_name"] for port in ports[-3:-1]], ["First Frame", "Last Frame"])
+        self.assertEqual([port["id"] for port in ports[-4:-1]], ["lock_first_frame", "lock_last_frame", "persona_pack"])
+        self.assertEqual([port["display_name"] for port in ports[-4:-2]], ["First Frame", "Last Frame"])
         v1 = {port["id"]: port for port in sampler_node.TelaRef2VASampler.define_schema().inputs}
         self.assertEqual(v1["lock_first_frame"]["display_name"], "First Frame (Ref2VA)")
         references = v2.TelaRef2VAReferences.execute(lock_last_frame="last", persona_pack="hero").args[0]
         self.assertEqual(references, {"frame_locks": (None, "last"), "persona_pack": "hero"})
         self.assertNotIn("frame_locks", v2.TelaRef2VAReferences.execute().args[0])
+
+    def test_ref2va_generation_pins_frame_lock_chain_in_frame_order(self):
+        picture = torch.full((1, 8, 8, 3), 0.1)
+        first, middle, late = (torch.full((1, 8, 8, 3), value) for value in (0.3, 0.5, 0.7))
+        with (patch.object(sampler_node, "sampler_outputs"),
+              patch.object(sampler_node, "generate_latent", return_value=({}, {}, None)) as generate):
+            sampler_node.sample_h3(
+                samples={"samples": torch.zeros((1, 24, 47, 54, 30))}, start_from="empty latent", model_type="Ref2VA",
+                checkpoint="h3", prompt="test", sampler="euler", steps=8, denoise=1.0, seed=1, vram_budget="auto",
+                reference_images={"ref_image_0": picture}, frame_locks=(first, None),
+                frame_lock_list=((late, -10), (middle, 60)),
+                text_encoder="text", video_vae="video", audio_vae="audio",
+            )
+        args, kwargs = generate.call_args
+        self.assertEqual([id(image) for image in args[8]], [id(picture), id(first), id(middle), id(late)])
+        self.assertEqual(kwargs["pins"], [None, 0, 60, 148])
+
+    def test_frame_locks_outside_the_video_or_on_the_same_frame_are_rejected(self):
+        image = torch.zeros((1, 8, 8, 3))
+        with self.assertRaisesRegex(ValueError, "outside this 158-frame video"):
+            sampler_node.resolve_frame_locks(None, ((image, 158),), 158)
+        with self.assertRaisesRegex(ValueError, "share frame 0"):
+            sampler_node.resolve_frame_locks((image, None), ((image, 0),), 158)
+        batch = torch.zeros((3, 8, 8, 3))
+        self.assertEqual(tuple(sampler_node.resolve_frame_locks(None, ((batch, -1),), 158)[0][0].shape), (1, 8, 8, 3))
+
+    def test_ref2va_refinement_adds_frame_lock_chain_as_guides(self):
+        middle = torch.full((1, 8, 8, 3), 0.5)
+        latent = {"samples": torch.ones((1, 24, 7, 12, 20))}
+        with (patch.object(sampler_node, "sampler_outputs"),
+              patch.object(sampler_node, "encode_conditions", return_value=([("cond", {})], Mock())),
+              patch.object(sampler_node, "add_frame_guides", return_value=[("guided", {})]) as guides,
+              patch.object(sampler_node, "refine_latent", return_value=latent)):
+            sampler_node.sample_h3(
+                samples=latent, start_from="input latent", model_type="Ref2VA", checkpoint="h3", prompt="test",
+                sampler="euler", steps=3, denoise=0.2, seed=1, vram_budget="auto", frame_lock_list=((middle, 12),),
+                reference_images={"ref_image_0": torch.zeros((1, 8, 8, 3))},
+                text_encoder="text", video_vae="video", audio_vae="audio",
+            )
+        self.assertIsNone(guides.call_args.args[2])
+        self.assertEqual([(id(image), index) for image, index in guides.call_args.kwargs["extra"]], [(id(middle), 12)])
+
+    def test_v2_frame_lock_nodes_chain_into_ref2va_references(self):
+        v2 = load_plugin_module("sampler_v2")
+        ports = v2.TelaRef2VAReferences.define_schema().inputs
+        self.assertEqual(ports[-1]["id"], "frame_locks")
+        chain = v2.TelaFrameLock.execute(image="a", frame=60).args[0]
+        chain = v2.TelaFrameLock.execute(image="b", frame=168, frame_locks=chain).args[0]
+        self.assertEqual(chain, (("a", 60), ("b", 168)))
+        references = v2.TelaRef2VAReferences.execute(frame_locks=chain).args[0]
+        self.assertEqual(references, {"frame_lock_list": (("a", 60), ("b", 168))})
 
     def test_connected_sigmas_take_precedence_over_zero_denoise_widget(self):
         with (patch.object(sampler_node, "sampler_outputs"),
